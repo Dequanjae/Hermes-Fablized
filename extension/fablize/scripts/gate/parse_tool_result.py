@@ -10,7 +10,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from ledger import classify_path_kind, redact
+if __package__:
+    from .ledger import classify_path_kind, redact
+else:
+    from ledger import classify_path_kind, redact
 
 
 VERIFY_RE = re.compile(

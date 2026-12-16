@@ -3,18 +3,16 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
-ROOT = Path(os.environ.get("FABLIZE_ROOT", Path.home() / ".hermes" / "extensions" / "fablize")).expanduser()
-GATE = ROOT / "scripts" / "gate"
-sys.path.insert(0, str(GATE))
+from ...extension.fablize.scripts.gate.ledger import add_unique, load_ledger, update_ledger
+from ...extension.fablize.scripts.gate.classify_task import classify_prompt, context_for_mode
+from ...extension.fablize.scripts.gate.parse_tool_result import changed_kinds, detect_failure, verification_record
+from ...extension.fablize.scripts.gate.verify_state import should_block_stop
 
-from ledger import add_unique, load_ledger, save_ledger, update_ledger  # noqa: E402
-from classify_task import classify_prompt, context_for_mode  # noqa: E402
-from parse_tool_result import changed_kinds, detect_failure, repeated_failure, verification_record  # noqa: E402
-from verify_state import should_block_stop  # noqa: E402
+PACKAGE = Path(__file__).resolve().parents[2]
+ROOT = PACKAGE / "extension" / "fablize"
 
 
 def _prompt_text(value: Any) -> str:
@@ -38,7 +36,14 @@ def _router_context(prompt: str) -> list[str]:
 
 
 def _ledger_identity(session_id: str = "", **kwargs: Any) -> dict[str, Any]:
-    return {"session_id": session_id or "no-session", "cwd": kwargs.get("cwd") or os.getcwd()}
+    cwd = kwargs.get("cwd")
+    if not cwd:
+        try:
+            from agent.runtime_cwd import resolve_agent_cwd
+            cwd = resolve_agent_cwd()
+        except ImportError:
+            cwd = os.getcwd()
+    return {"session_id": session_id or "no-session", "cwd": str(cwd)}
 
 
 def pre_llm_call(session_id: str = "", user_message: Any = "", **kwargs: Any) -> dict[str, str] | None:
@@ -72,40 +77,48 @@ def post_tool_call(tool_name: str = "", args: dict[str, Any] | None = None,
         mapped_args["file_path"] = args.get("file_path") or args.get("path") or ""
     elif mapped_name == "Bash":
         mapped_args["command"] = args.get("command") or ""
-    event = {"session_id": session_id or "no-session", "cwd": kwargs.get("cwd") or os.getcwd(),
+    event = {**_ledger_identity(session_id, **kwargs),
              "tool_name": mapped_name, "tool_input": mapped_args, "tool_response": raw_result}
     kinds = changed_kinds(event)
     failure = detect_failure(event)
-    verification = verification_record(event)
+    # A command string inside a patch is not an observed command execution.
+    verification = verification_record(event) if mapped_name == "Bash" else None
+    if verification:
+        exit_code = raw_result.get("exit_code") if isinstance(raw_result, dict) else None
+        verification["success"] = (exit_code == 0) if type(exit_code) is int else None
 
     def record(ledger: dict[str, Any]) -> None:
         if kinds:
             ledger["changed_files_seen"] = True
             add_unique(ledger, "change_kinds", kinds)
+            # A passing check before the latest edit cannot verify that edit.
+            ledger["verification_results"] = []
+            ledger["verification_commands"] = []
         if verification:
             ledger["verification_results"].append(verification)
             ledger["verification_commands"].append(verification["command"])
         if failure:
             ledger["failures"].append(failure)
 
-    ledger = update_ledger({"session_id": session_id or "no-session", "cwd": event["cwd"]}, record)
-    repeat = repeated_failure(ledger.get("failures", [])) if failure else None
-    if repeat:
-        return
+    update_ledger({"session_id": session_id or "no-session", "cwd": event["cwd"]}, record)
 
 
 def pre_verify(session_id: str = "", attempt: int = 0, **kwargs: Any) -> dict[str, str] | None:
     identity = _ledger_identity(session_id, **kwargs)
-    ledger = load_ledger(identity)
-    block, reason = should_block_stop(ledger)
-    if not block:
-        return None
-    ledger["stop_blocks"] = int(ledger.get("stop_blocks") or 0) + 1
-    save_ledger(identity, ledger)
-    return {"action": "continue", "message": reason}
+    verdict: dict[str, str] = {}
+
+    def check(ledger: dict[str, Any]) -> None:
+        block, reason = should_block_stop(ledger)
+        if block:
+            ledger["stop_blocks"] = int(ledger.get("stop_blocks") or 0) + 1
+            verdict.update(action="continue", message=reason)
+
+    update_ledger(identity, check)
+    return verdict or None
 
 
 def register(ctx: Any) -> None:
+    ctx.register_skill("fablize", PACKAGE / "skill" / "fablize" / "SKILL.md")
     ctx.register_hook("pre_llm_call", pre_llm_call)
     ctx.register_hook("post_tool_call", post_tool_call)
     ctx.register_hook("pre_verify", pre_verify)

@@ -1,0 +1,9 @@
+name: fablize
+version: 2.1.1-hermes.2
+description: Hermes-native task routing and observed verification gates.
+author: fivetaku; Hermes adaptation by Dequanjae
+license: MIT
+manifest_version: 2
+api_version: 1
+tags: [workflow, verification]
+provides_hooks: [pre_llm_call, post_tool_call, pre_verify]
